@@ -42,7 +42,7 @@
     <canvas id="cv"></canvas>
     <div id="overlay">
       <h1>Robot Defense</h1>
-      <p>화면을 누르거나 끌면 <b>조준 원</b>이 움직입니다. 로봇이 원을 쫓아가서, <b>도착해야</b> 원 안의 적을 공격합니다. 벙커 병사는 알아서 쏩니다.</p>
+      <p>화면을 누르거나 끌면 <b>조준 원</b>이 움직입니다. 로봇이 원을 쫓아가다가, 원 안의 적이 <b>로봇 사거리</b>에 들어오면 따발총을 쏩니다. 벙커 병사는 알아서 쏩니다.</p>
       <p id="result"></p>
       <button id="start">시작</button>
     </div>
@@ -62,13 +62,13 @@
   const T = {
     bunkerR: 22, bunkerHp: 100,
     soldierRange: 115, soldierCd: 0.6,
-    robotSpeed: 150, robotAccelMul: 4, robotCd: 0.45,
+    robotSpeed: 150, robotAccelMul: 4, robotCd: 0.08, robotRange: 75,
     cursorR: 34,
     enemyR: 7, enemyHp: 3, enemySpeed: 22, enemyDps: 4,
   };
   const UPG = [
     { id: 'rs', name: '로봇 속도', desc: '+12%', cost: 10, mul: 1.5 },
-    { id: 'rd', name: '로봇 공격력', desc: '+1', cost: 12, mul: 1.5 },
+    { id: 'rd', name: '로봇 공격력', desc: '+0.5', cost: 12, mul: 1.5 },
     { id: 'cr', name: '조준 원 크기', desc: '+10%', cost: 15, mul: 1.6 },
     { id: 'sn', name: '병사 추가', desc: '+1명', cost: 20, mul: 1.7, max: 8 },
     { id: 'sd', name: '병사 공격력', desc: '+1', cost: 15, mul: 1.5 },
@@ -134,7 +134,7 @@
   }
 
   const botSpeed = () => T.robotSpeed * Math.pow(1.12, g.lv.rs) * EXP[expIdx];
-  const botDmg = () => 3 + g.lv.rd;
+  const botDmg = () => 1 + 0.5 * g.lv.rd;
   const curR = () => T.cursorR * Math.pow(1.1, g.lv.cr);
   const solDmg = () => 1 + g.lv.sd;
 
@@ -209,20 +209,24 @@
     if (al > amax) { ax *= amax / al; ay *= amax / al; }
     b.vx += ax; b.vy += ay; b.x += b.vx * dt; b.y += b.vy * dt;
 
-    // 로봇이 조준 원 안에 도착해야만 원 안의 적을 때린다
+    // 따발총: 조준 원 안에 있고 로봇 사거리에도 들어온 적 중 가장 가까운 놈에게 연사
     const R = curR();
-    b.armed = Math.hypot(g.cur.x - b.x, g.cur.y - b.y) <= R;
-    b.cd -= dt;
-    if (b.armed && b.cd <= 0) {
-      let hit = false;
-      for (let i = g.enemies.length - 1; i >= 0; i--) {
-        const e = g.enemies[i];
-        if (Math.hypot(e.x - g.cur.x, e.y - g.cur.y) <= R + T.enemyR) {
-          hit = true; e.hp -= botDmg(); e.flash = 0.1;
-          if (e.hp <= 0) kill(i);
-        }
+    b.armed = false; b.cd -= dt;
+    let ti = -1, td = T.robotRange + T.enemyR;
+    for (let i = 0; i < g.enemies.length; i++) {
+      const e = g.enemies[i];
+      if (Math.hypot(e.x - g.cur.x, e.y - g.cur.y) > R + T.enemyR) continue;
+      const d = Math.hypot(e.x - b.x, e.y - b.y);
+      if (d < td) { td = d; ti = i; }
+    }
+    if (ti >= 0) {
+      b.armed = true;
+      if (b.cd <= 0) {
+        const e = g.enemies[ti];
+        g.tracers.push({ x1: b.x, y1: b.y, x2: e.x + (Math.random() - 0.5) * 6, y2: e.y + (Math.random() - 0.5) * 6, life: 0.05, bot: true });
+        e.hp -= botDmg(); e.flash = 0.05; b.cd = T.robotCd;
+        if (e.hp <= 0) kill(ti);
       }
-      if (hit) { b.cd = T.robotCd; g.rings.push({ x: g.cur.x, y: g.cur.y, r: R, life: 0.18 }); }
     }
 
     for (const a of [g.tracers, g.rings]) for (let i = a.length - 1; i >= 0; i--) if ((a[i].life -= dt) <= 0) a.splice(i, 1);
@@ -262,8 +266,7 @@
     }
 
     // 사격선
-    ctx.strokeStyle = '#ffe9a8'; ctx.lineWidth = 1;
-    for (const t of g.tracers) { ctx.beginPath(); ctx.moveTo(t.x1, t.y1); ctx.lineTo(t.x2, t.y2); ctx.stroke(); }
+    for (const t of g.tracers) { ctx.strokeStyle = t.bot ? '#ffab4a' : '#ffe9a8'; ctx.lineWidth = t.bot ? 1.6 : 1; ctx.beginPath(); ctx.moveTo(t.x1, t.y1); ctx.lineTo(t.x2, t.y2); ctx.stroke(); }
 
     // 조준 원 ↔ 로봇
     const b = g.bot, R = curR();
@@ -274,12 +277,9 @@
     ctx.beginPath(); ctx.moveTo(g.cur.x - 4, g.cur.y); ctx.lineTo(g.cur.x + 4, g.cur.y);
     ctx.moveTo(g.cur.x, g.cur.y - 4); ctx.lineTo(g.cur.x, g.cur.y + 4); ctx.stroke();
 
-    for (const r of g.rings) {
-      ctx.fillStyle = `rgba(255,171,74,${r.life / 0.18 * 0.35})`;
-      ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 6.283); ctx.fill();
-    }
-
-    // 로봇
+    // 로봇 + 사거리
+    ctx.strokeStyle = 'rgba(255,171,74,.3)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(b.x, b.y, T.robotRange, 0, 6.283); ctx.stroke();
     ctx.fillStyle = '#ffab4a'; ctx.fillRect(b.x - 6, b.y - 6, 12, 12);
     ctx.strokeStyle = '#7a4a12'; ctx.lineWidth = 1.5; ctx.strokeRect(b.x - 6, b.y - 6, 12, 12);
 
