@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Robot Defense 프로토타입</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #12151c; color: #dfe6f0; overflow: hidden;
+    font: 13px/1.3 system-ui, -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    user-select: none; -webkit-user-select: none; }
+  #app { display: flex; width: 100%; height: 100%; }
+  #stage { position: relative; flex: 1; min-width: 0; min-height: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #panel { width: 168px; flex: none; background: #1a1f2a; border-left: 1px solid #2c3444;
+    display: flex; flex-direction: column; gap: 5px; padding: 6px; overflow-y: auto; }
+  #scrap { font-size: 15px; font-weight: 700; color: #ffd166; padding: 2px 4px; }
+  button { font: inherit; color: inherit; background: #263042; border: 1px solid #3a475e; border-radius: 6px;
+    padding: 6px 8px; text-align: left; cursor: pointer; touch-action: manipulation; }
+  button:disabled { opacity: .4; }
+  button:not(:disabled):active { background: #35435c; }
+  button b { display: block; font-size: 12px; }
+  button span { font-size: 11px; color: #9fb0c8; }
+  #exp { margin-top: auto; background: #2a2433; border-color: #4a3d5e; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 10px; background: rgba(10,12,18,.72); text-align: center; padding: 16px; }
+  #overlay h1 { margin: 0; font-size: 20px; }
+  #overlay p { margin: 0; color: #b8c4d6; max-width: 420px; }
+  #overlay button { text-align: center; padding: 10px 22px; font-size: 15px; font-weight: 700; background: #2f6f4f; border-color: #46a070; }
+  @media (orientation: portrait) {
+    #app { flex-direction: column; }
+    #panel { width: auto; height: 190px; flex-direction: row; flex-wrap: wrap; border-left: 0; border-top: 1px solid #2c3444; }
+    #panel button { flex: 1 1 30%; }
+    #scrap { flex: 1 1 100%; }
+    #exp { margin-top: 0; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <canvas id="cv"></canvas>
+    <div id="overlay">
+      <h1>Robot Defense</h1>
+      <p>화면을 누르거나 끌면 <b>조준 원</b>이 움직입니다. 로봇이 원을 쫓아가서, <b>도착해야</b> 원 안의 적을 공격합니다. 벙커 병사는 알아서 쏩니다.</p>
+      <p id="result"></p>
+      <button id="start">시작</button>
+    </div>
+  </div>
+  <div id="panel">
+    <div id="scrap">⚙ 0</div>
+  </div>
+</div>
+<script>
+(() => {
+  const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+  const stage = document.getElementById('stage'), panel = document.getElementById('panel');
+  const overlay = document.getElementById('overlay'), resultEl = document.getElementById('result');
+  const scrapEl = document.getElementById('scrap');
+
+  // ---- 튜닝 수치 (단위: 화면 짧은 변 = 400) ----
+  const T = {
+    bunkerR: 22, bunkerHp: 100,
+    soldierRange: 115, soldierCd: 0.6,
+    robotSpeed: 150, robotAccelMul: 4, robotCd: 0.45,
+    cursorR: 34,
+    enemyR: 7, enemyHp: 3, enemySpeed: 22, enemyDps: 4,
+  };
+  const UPG = [
+    { id: 'rs', name: '로봇 속도', desc: '+12%', cost: 10, mul: 1.5 },
+    { id: 'rd', name: '로봇 공격력', desc: '+1', cost: 12, mul: 1.5 },
+    { id: 'cr', name: '조준 원 크기', desc: '+10%', cost: 15, mul: 1.6 },
+    { id: 'sn', name: '병사 추가', desc: '+1명', cost: 20, mul: 1.7, max: 8 },
+    { id: 'sd', name: '병사 공격력', desc: '+1', cost: 15, mul: 1.5 },
+    { id: 'hp', name: '벙커 수리', desc: '+30 HP', cost: 15, mul: 1.25 },
+  ];
+  const EXP = [0.5, 1, 2]; // 실험용 로봇 속도 배율
+  let expIdx = 1;
+
+  let W = 0, H = 0, S = 1, hw = 0, hh = 0, dpr = 1;
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = stage.clientWidth; H = stage.clientHeight;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    S = Math.min(W, H) / 400; hw = W / 2 / S; hh = H / 2 / S;
+  }
+  window.addEventListener('resize', resize);
+
+  let g, running = false;
+  function reset() {
+    g = {
+      t: 0, hp: T.bunkerHp, scrap: 0, kills: 0,
+      lv: Object.fromEntries(UPG.map(u => [u.id, 0])),
+      cur: { x: 90, y: 0 },
+      bot: { x: 40, y: 0, vx: 0, vy: 0, cd: 0, armed: false },
+      soldiers: [0, 0], // 각 병사의 쿨다운
+      enemies: [], tracers: [], rings: [],
+      trickle: 1, burst: 6,
+    };
+    refreshPanel();
+  }
+
+  // ---- 업그레이드 패널 ----
+  const btns = {};
+  for (const u of UPG) {
+    const b = document.createElement('button');
+    b.addEventListener('click', () => buy(u));
+    panel.appendChild(b); btns[u.id] = b;
+  }
+  const expBtn = document.createElement('button');
+  expBtn.id = 'exp';
+  expBtn.addEventListener('click', () => { expIdx = (expIdx + 1) % EXP.length; refreshPanel(); });
+  panel.appendChild(expBtn);
+
+  const cost = u => Math.round(u.cost * Math.pow(u.mul, g.lv[u.id]));
+  const maxed = u => u.max != null && (u.id === 'sn' ? g.soldiers.length >= u.max : g.lv[u.id] >= u.max);
+  function buy(u) {
+    const c = cost(u);
+    if (!running || g.scrap < c || maxed(u)) return;
+    if (u.id === 'hp' && g.hp >= T.bunkerHp) return;
+    g.scrap -= c; g.lv[u.id]++;
+    if (u.id === 'sn') g.soldiers.push(0);
+    if (u.id === 'hp') g.hp = Math.min(T.bunkerHp, g.hp + 30);
+    refreshPanel();
+  }
+  function refreshPanel() {
+    scrapEl.textContent = '⚙ ' + g.scrap;
+    for (const u of UPG) {
+      const b = btns[u.id], m = maxed(u);
+      b.innerHTML = `<b>${u.name} <span>Lv${g.lv[u.id]}</span></b><span>${u.desc} · ${m ? 'MAX' : '⚙ ' + cost(u)}</span>`;
+      b.disabled = m || g.scrap < cost(u) || (u.id === 'hp' && g.hp >= T.bunkerHp);
+    }
+    expBtn.innerHTML = `<b>실험: 로봇 속도 ×${EXP[expIdx]}</b><span>눌러서 느림/보통/빠름</span>`;
+  }
+
+  const botSpeed = () => T.robotSpeed * Math.pow(1.12, g.lv.rs) * EXP[expIdx];
+  const botDmg = () => 3 + g.lv.rd;
+  const curR = () => T.cursorR * Math.pow(1.1, g.lv.cr);
+  const solDmg = () => 1 + g.lv.sd;
+
+  // ---- 입력 ----
+  function setCursor(e) {
+    const r = cv.getBoundingClientRect();
+    g.cur.x = Math.max(-hw, Math.min(hw, (e.clientX - r.left - W / 2) / S));
+    g.cur.y = Math.max(-hh, Math.min(hh, (e.clientY - r.top - H / 2) / S));
+  }
+  cv.addEventListener('pointerdown', e => { cv.setPointerCapture(e.pointerId); setCursor(e); });
+  cv.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' || e.buttons || e.pressure > 0) setCursor(e); });
+
+  // ---- 스폰 ----
+  function spawn(angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const d = Math.min((hw + 12) / Math.abs(c || 1e-6), (hh + 12) / Math.abs(s || 1e-6));
+    const hp = Math.round(T.enemyHp * (1 + g.t / 45));
+    g.enemies.push({ x: c * d, y: s * d, hp, max: hp, flash: 0 });
+  }
+
+  function kill(i) {
+    g.enemies.splice(i, 1);
+    g.kills++; g.scrap += 1 + Math.floor(g.t / 60);
+  }
+
+  // ---- 업데이트 ----
+  let panelT = 0;
+  function update(dt) {
+    g.t += dt;
+    // 사방에서 조금씩 + 한 방향에서 몰려오는 무리
+    g.trickle -= dt;
+    if (g.trickle <= 0) { spawn(Math.random() * 6.283); g.trickle = Math.max(0.3, 1.4 - g.t * 0.008); }
+    g.burst -= dt;
+    if (g.burst <= 0) {
+      const a = Math.random() * 6.283, n = 5 + Math.floor(g.t / 15);
+      for (let i = 0; i < n; i++) spawn(a + (Math.random() - 0.5) * 0.5);
+      g.burst = Math.max(6, 12 - g.t * 0.02);
+    }
+
+    // 적 이동 / 벙커 공격
+    const es = Math.min(40, T.enemySpeed + g.t * 0.05), stop = T.bunkerR + T.enemyR;
+    for (const e of g.enemies) {
+      const d = Math.hypot(e.x, e.y);
+      if (d > stop) { e.x -= e.x / d * es * dt; e.y -= e.y / d * es * dt; }
+      else g.hp -= T.enemyDps * dt;
+      if (e.flash > 0) e.flash -= dt;
+    }
+
+    // 병사 자동 사격: 사거리 안에서 가장 가까운 적
+    for (let s = 0; s < g.soldiers.length; s++) {
+      g.soldiers[s] -= dt;
+      if (g.soldiers[s] > 0) continue;
+      let bi = -1, bd = T.soldierRange;
+      for (let i = 0; i < g.enemies.length; i++) {
+        const d = Math.hypot(g.enemies[i].x, g.enemies[i].y);
+        if (d < bd) { bd = d; bi = i; }
+      }
+      if (bi < 0) { g.soldiers[s] = 0; continue; }
+      const e = g.enemies[bi], a = s / g.soldiers.length * 6.283;
+      g.tracers.push({ x1: Math.cos(a) * T.bunkerR, y1: Math.sin(a) * T.bunkerR, x2: e.x, y2: e.y, life: 0.08 });
+      e.hp -= solDmg(); e.flash = 0.08;
+      if (e.hp <= 0) kill(bi);
+      g.soldiers[s] = T.soldierCd * (0.85 + Math.random() * 0.3);
+    }
+
+    // 로봇: 조준 원을 쫓아간다 (관성 있음)
+    const b = g.bot, sp = botSpeed(), acc = sp * T.robotAccelMul;
+    let dx = g.cur.x - b.x, dy = g.cur.y - b.y, dist = Math.hypot(dx, dy);
+    const want = dist < 1 ? 0 : sp * Math.min(1, dist / 18);
+    const tvx = dist ? dx / dist * want : 0, tvy = dist ? dy / dist * want : 0;
+    let ax = tvx - b.vx, ay = tvy - b.vy; const al = Math.hypot(ax, ay), amax = acc * dt;
+    if (al > amax) { ax *= amax / al; ay *= amax / al; }
+    b.vx += ax; b.vy += ay; b.x += b.vx * dt; b.y += b.vy * dt;
+
+    // 로봇이 조준 원 안에 도착해야만 원 안의 적을 때린다
+    const R = curR();
+    b.armed = Math.hypot(g.cur.x - b.x, g.cur.y - b.y) <= R;
+    b.cd -= dt;
+    if (b.armed && b.cd <= 0) {
+      let hit = false;
+      for (let i = g.enemies.length - 1; i >= 0; i--) {
+        const e = g.enemies[i];
+        if (Math.hypot(e.x - g.cur.x, e.y - g.cur.y) <= R + T.enemyR) {
+          hit = true; e.hp -= botDmg(); e.flash = 0.1;
+          if (e.hp <= 0) kill(i);
+        }
+      }
+      if (hit) { b.cd = T.robotCd; g.rings.push({ x: g.cur.x, y: g.cur.y, r: R, life: 0.18 }); }
+    }
+
+    for (const a of [g.tracers, g.rings]) for (let i = a.length - 1; i >= 0; i--) if ((a[i].life -= dt) <= 0) a.splice(i, 1);
+
+    panelT -= dt;
+    if (panelT <= 0) { refreshPanel(); panelT = 0.15; }
+    if (g.hp <= 0) gameOver();
+  }
+
+  // ---- 그리기 (도형만) ----
+  function draw() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#12151c'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.setTransform(dpr * S, 0, 0, dpr * S, cv.width / 2, cv.height / 2);
+
+    // 병사 사거리
+    ctx.strokeStyle = 'rgba(120,160,220,.12)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(0, 0, T.soldierRange, 0, 6.283); ctx.stroke();
+
+    // 벙커 + 병사
+    ctx.fillStyle = '#3d4b63'; ctx.beginPath(); ctx.arc(0, 0, T.bunkerR, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = '#7f93b3'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = '#8fd3ff';
+    for (let s = 0; s < g.soldiers.length; s++) {
+      const a = s / g.soldiers.length * 6.283;
+      ctx.beginPath(); ctx.arc(Math.cos(a) * (T.bunkerR - 5), Math.sin(a) * (T.bunkerR - 5), 3, 0, 6.283); ctx.fill();
+    }
+
+    // 적
+    for (const e of g.enemies) {
+      ctx.fillStyle = e.flash > 0 ? '#fff' : '#6fcf6f';
+      ctx.beginPath(); ctx.arc(e.x, e.y, T.enemyR, 0, 6.283); ctx.fill();
+      if (e.hp < e.max) {
+        ctx.fillStyle = '#000'; ctx.fillRect(e.x - 7, e.y - 12, 14, 2);
+        ctx.fillStyle = '#ff6b6b'; ctx.fillRect(e.x - 7, e.y - 12, 14 * Math.max(0, e.hp / e.max), 2);
+      }
+    }
+
+    // 사격선
+    ctx.strokeStyle = '#ffe9a8'; ctx.lineWidth = 1;
+    for (const t of g.tracers) { ctx.beginPath(); ctx.moveTo(t.x1, t.y1); ctx.lineTo(t.x2, t.y2); ctx.stroke(); }
+
+    // 조준 원 ↔ 로봇
+    const b = g.bot, R = curR();
+    ctx.strokeStyle = 'rgba(255,170,80,.25)'; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(b.x, b.y); ctx.lineTo(g.cur.x, g.cur.y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.strokeStyle = b.armed ? '#ffab4a' : 'rgba(255,255,255,.45)'; ctx.lineWidth = b.armed ? 2 : 1.2;
+    ctx.beginPath(); ctx.arc(g.cur.x, g.cur.y, R, 0, 6.283); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(g.cur.x - 4, g.cur.y); ctx.lineTo(g.cur.x + 4, g.cur.y);
+    ctx.moveTo(g.cur.x, g.cur.y - 4); ctx.lineTo(g.cur.x, g.cur.y + 4); ctx.stroke();
+
+    for (const r of g.rings) {
+      ctx.fillStyle = `rgba(255,171,74,${r.life / 0.18 * 0.35})`;
+      ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 6.283); ctx.fill();
+    }
+
+    // 로봇
+    ctx.fillStyle = '#ffab4a'; ctx.fillRect(b.x - 6, b.y - 6, 12, 12);
+    ctx.strokeStyle = '#7a4a12'; ctx.lineWidth = 1.5; ctx.strokeRect(b.x - 6, b.y - 6, 12, 12);
+
+    // HUD
+    const x0 = -hw + 8, y0 = -hh + 8;
+    ctx.fillStyle = '#000'; ctx.fillRect(x0, y0, 120, 8);
+    ctx.fillStyle = g.hp > 30 ? '#5fd38a' : '#ff6b6b'; ctx.fillRect(x0, y0, 120 * Math.max(0, g.hp / T.bunkerHp), 8);
+    ctx.fillStyle = '#dfe6f0'; ctx.font = '11px system-ui, sans-serif'; ctx.textBaseline = 'top';
+    const m = Math.floor(g.t / 60), s = Math.floor(g.t % 60);
+    ctx.fillText(`벙커 ${Math.max(0, Math.ceil(g.hp))}   ${m}:${String(s).padStart(2, '0')}   처치 ${g.kills}`, x0, y0 + 12);
+  }
+
+  function gameOver() {
+    running = false;
+    const m = Math.floor(g.t / 60), s = Math.floor(g.t % 60);
+    resultEl.textContent = `벙커 함락 — ${m}분 ${s}초 생존, ${g.kills}마리 처치 (로봇 속도 ×${EXP[expIdx]})`;
+    document.getElementById('start').textContent = '다시 시작';
+    overlay.style.display = 'flex';
+  }
+  document.getElementById('start').addEventListener('click', () => {
+    reset(); overlay.style.display = 'none'; running = true; last = performance.now();
+  });
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (running && !document.hidden) update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  resize(); reset(); requestAnimationFrame(frame);
+  window.__rd = { get g() { return g; }, update }; // 테스트용
+})();
+</script>
+</body>
+</html>
